@@ -1,8 +1,10 @@
-use std::{cell::RefCell, cmp::Reverse, collections::{btree_map, BTreeMap, BinaryHeap, HashMap, HashSet}, ops::RangeInclusive, str::FromStr};
-use dotenv::dotenv;
-use chrono::{format, DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use std::{cmp::Reverse, collections::{btree_map, BTreeMap, BinaryHeap, HashMap}, ops::RangeInclusive};
+use chrono_tz::{Europe::London, Tz};
+use dotenvy::dotenv;
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use rdkafka::{config::RDKafkaLogLevel, consumer::{CommitMode, Consumer, StreamConsumer}, error::KafkaResult, message::Headers, ClientConfig, Message};
 use roxmltree::{Document, Node};
+use sqlx::{postgres::PgPoolOptions, Postgres, Transaction};
 
 mod path;
 
@@ -63,8 +65,8 @@ struct Journey {
 struct ScheduledLocation {
     id: String,
     platform: Option<String>,
-    arrives: Option<NaiveDateTime>,
-    departs: Option<NaiveDateTime>,
+    arrives: Option<DateTime<Tz>>,
+    departs: Option<DateTime<Tz>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,13 +75,13 @@ struct Leg(Departure, Arrival);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Arrival {
     id: String,
-    time: NaiveDateTime,
+    time: DateTime<Tz>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Departure {
     id: String,
-    time: NaiveDateTime,
+    time: DateTime<Tz>,
 }
 
 struct TIPLOC(String);
@@ -101,55 +103,117 @@ fn get<'a>(node: &Node<'a, '_>, attr: &str) -> &'a str {
     node.attribute(attr).unwrap()
 }
 
-fn parse(doc: &Document<'_>) -> impl Iterator<Item = Journey> {
+async fn add_journey(conn: &mut Transaction<'static, Postgres>, rid: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query!("
+        INSERT INTO journey (rid, date) VALUES ($1, $2) ON CONFLICT DO NOTHING
+    ", rid, date)
+    .execute(&mut **conn)
+    .await?
+    .rows_affected() == 1)
+}
+
+async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, rid: &str, departure: Departure, arrival: Arrival) -> Result<(), sqlx::Error> {
+    sqlx::query!("
+        INSERT INTO location (tpl) VALUES ($1) ON CONFLICT DO NOTHING
+    ", arrival.id).execute(&mut **conn).await?;
+    sqlx::query!("
+        INSERT INTO location (tpl) VALUES ($1) ON CONFLICT DO NOTHING
+    ", departure.id).execute(&mut **conn).await?;
+    sqlx::query!("
+        INSERT INTO journey_leg (rid, depart_loc, arrive_loc, depart_time, arrive_time) VALUES ($1, $2, $3, $4, $5)
+    ", rid, departure.id, arrival.id, departure.time, arrival.time).execute(&mut **conn).await?;
+
+    Ok(())
+}
+
+async fn parse(doc: &Document<'_>) -> Result<(), sqlx::Error> {
     let pportNode = doc.root()
         .first_child()
         .unwrap();
 
-    fn parse_date(date: &str, time: Option<&str>) -> Option<NaiveDateTime> {
-        time.map(|time| {
-            let parsed_date = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+    let conn = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await?;
 
-            let time_fmt_string = match time.len() {
-                5 => "%H:%M",
-                8 => "%H:%M:%S",
-                _ => unreachable!("Unsupported time format"),
-            };
-    
-            NaiveDateTime::new(parsed_date, NaiveTime::parse_from_str(time, time_fmt_string).unwrap())
-        })
+    fn parse_date_pair(date: &mut NaiveDate, depart_time: &str, arrive_time: &str) -> (DateTime<Tz>, DateTime<Tz>) {
+        let time_fmt_string = |time: &str| match time.len() {
+            5 => "%H:%M",
+            8 => "%H:%M:%S",
+            _ => unreachable!("Unsupported time format"),
+        };
+
+        let depart = London.from_local_datetime(&NaiveDateTime::new(
+            date.clone(),
+            NaiveTime::parse_from_str(depart_time, time_fmt_string(depart_time)).unwrap()
+        )).unwrap();
+
+        let mut arrive = London.from_local_datetime(&NaiveDateTime::new(
+            date.clone(),
+            NaiveTime::parse_from_str(arrive_time, time_fmt_string(arrive_time)).unwrap()
+        )).unwrap();
+
+        if arrive < depart && depart - arrive >= TimeDelta::hours(6) {
+            arrive += TimeDelta::days(1);
+            *date += TimeDelta::days(1);
+        }
+        (depart, arrive)
     }
 
-    pportNode
+    for journey in pportNode 
         .children()
         .filter(|node| node.has_tag_name("Journey"))
-        .filter(
-            |node|
-                node.attribute("isPassengerSvc").map(|x| x == "true").unwrap_or(true)
-                && node.attribute("deleted").map(|x| x == "false").unwrap_or(true)
-            )
-        .map(
-            |journey|
-            (journey, journey
+        .filter(|node|
+            node.attribute("isPassengerSvc").map(|x| x == "true").unwrap_or(true)
+            && node.attribute("deleted").map(|x| x == "false").unwrap_or(true)
+        ) {
+            let rid = journey.attribute("rid").unwrap();
+            let mut date = NaiveDate::parse_from_str(journey.attribute("ssd").unwrap(), "%Y-%m-%d").unwrap();
+            let mut tx = conn.begin().await?;
+
+            if !add_journey(&mut tx, rid, date).await? {
+                // println!("journey {} already exists", rid);
+                continue;
+            }
+
+            let stops = journey
                 .children()
                 .filter(|node| node.is_element())
                 .filter(|node| match node.tag_name().name() {
                     "OR" | "DT" | "IP" => true,
                     _ => false,
                 })
-                .map(|node| ScheduledLocation { 
-                    id: node.attribute("tpl").unwrap().to_string(),
-                    platform: node.attribute("plat").map(str::to_string),
-                    arrives: parse_date(journey.attribute("ssd").unwrap(), node.attribute("wta")),
-                    departs: parse_date(journey.attribute("ssd").unwrap(), node.attribute("wtd")),
-                })
-                .collect::<Vec<_>>()
-            )
-        )
-        .map(|(j, locations)| Journey { 
-            rid: j.attribute("rid").unwrap().to_string(), 
-            locations,
-        })
+                .filter(|node| node.attribute("can").unwrap_or("false") == "false");
+
+            for (departure, arrival) in stops.clone().zip(stops.skip(1)) {
+                if departure.attribute("wtd").is_none() || arrival.attribute("wta").is_none() {
+                    println!("Missing wtd or wta on journey {}", rid);
+                    continue;
+                }
+
+                let (depart_time, arrive_time) = parse_date_pair(
+                    &mut date, 
+                    departure.attribute("wtd").unwrap(), 
+                    arrival.attribute("wta").unwrap(),
+                );
+                add_journey_leg(
+                    &mut tx, 
+                    rid, 
+                    Departure { 
+                        id: departure.attribute("tpl").unwrap().to_string(), 
+                        time: depart_time,
+                    }, 
+                    Arrival { 
+                        id: arrival.attribute("tpl").unwrap().to_string(), 
+                        time: arrive_time,
+                    }, 
+                ).await?;
+            }
+
+            tx.commit().await?;
+        };
+    
+    Ok(())
 }
 
 fn build_to_map(journeys: impl Iterator<Item = Journey>) -> BTreeMap<Arrival, Journey> {
@@ -169,11 +233,11 @@ fn build_to_map(journeys: impl Iterator<Item = Journey>) -> BTreeMap<Arrival, Jo
     result
 }
 
-fn build_range(id: &str, start_time: NaiveDateTime, end_time: NaiveDateTime) -> RangeInclusive<Arrival> {
+fn build_range(id: &str, start_time: DateTime<Tz>, end_time: DateTime<Tz>) -> RangeInclusive<Arrival> {
     Arrival{ id: id.to_string(), time: start_time }..=Arrival{ id: id.to_string(), time: end_time }
 }
 
-fn get_neighbors<'a>(map: btree_map::Range<'a, Arrival, Journey>, start_time: NaiveDateTime) -> impl Iterator<Item = (Departure, Arrival, TimeDelta)> {
+fn get_neighbors<'a>(map: btree_map::Range<'a, Arrival, Journey>, start_time: DateTime<Tz>) -> impl Iterator<Item = (Departure, Arrival, TimeDelta)> {
     map
         .into_iter()
         .filter_map(
@@ -194,7 +258,7 @@ fn get_neighbors<'a>(map: btree_map::Range<'a, Arrival, Journey>, start_time: Na
     )
 }
 
-fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &str, start_time: NaiveDateTime) -> Vec<(String, Leg)> {
+fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &str, start_time: DateTime<Tz>) -> Vec<(String, Leg)> {
     fn reconstruct_path<'a>(
         map: &'a BTreeMap<Arrival, Journey>,
         legs: &HashMap<(String, String), Leg>,
@@ -204,7 +268,9 @@ fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &st
         let mut path = vec![];
 
         while let Some(node) = came_from.get(&current) {
-            let departure = legs.get(&(node.clone(), current)).cloned().unwrap_or(Leg(Departure { id: String::new(), time: NaiveDateTime::MIN }, Arrival { id: String::new(), time: NaiveDateTime::MAX }));
+            let departure = legs.get(&(node.clone(), current))
+                .cloned()
+                .unwrap();
             path.push((
                 map.get(&departure.1).map(|x| x.rid.clone()).unwrap_or_default(),
                 departure.clone(), 
@@ -254,39 +320,41 @@ fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &st
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), sqlx::Error> {
     dotenv().ok();
-    receive2().await.unwrap();
     let text = std::fs::read_to_string("data/PPTimetable_20250412020500_v8.xml").unwrap();
     let doc = roxmltree::Document::parse(&text).unwrap();
     
     // let heap = parse(&doc).collect::<BinaryHeap<_>>();
 
-    let map = build_to_map(parse(&doc));
-    let date = NaiveDate::from_ymd_opt(2025, 4, 12).unwrap();
-    let time  = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
-    let start_date = NaiveDateTime::new(date, time);
+    parse(&doc).await?;
+    Ok(())
 
-    let range = map.range(build_range(
-        "LMNGTNS", 
-        start_date, 
-        start_date + Duration::hours(3),
-    ));
+    // let map = build_to_map(parse(&doc));
+    // let date = NaiveDate::from_ymd_opt(2025, 4, 12).unwrap();
+    // let time  = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+    // let start_date = NaiveDateTime::new(date, time);
 
-    // let neighbors = get_neighbors(range, start_date);
-    // let (n, d) = neighbors[0].clone();
-    // let next_date = start_date + d;
-    // let range2 =  map.range(build_range("COVNTRY", next_date, next_date + Duration::hours(3)));
+    // let range = map.range(build_range(
+    //     "LMNGTNS", 
+    //     start_date, 
+    //     start_date + Duration::hours(3),
+    // ));
 
-    // let neighbors2: = get_neighbors(range2, next_date);
+    // // let neighbors = get_neighbors(range, start_date);
+    // // let (n, d) = neighbors[0].clone();
+    // // let next_date = start_date + d;
+    // // let range2 =  map.range(build_range("COVNTRY", next_date, next_date + Duration::hours(3)));
 
-    let route = shortest_route(&map, "LMNGTNS", "LEWES", start_date);
+    // // let neighbors2: = get_neighbors(range2, next_date);
 
-    for stop in route.iter() {
-        println!("{:?}", stop);
-    }
+    // let route = shortest_route(&map, "LMNGTNS", "LEWES", start_date);
 
-    let duration = (route.last().unwrap().1.1.time - start_date);
-    println!("Time: {:0>2}:{:0>2}", duration.num_hours(), duration.num_minutes() % 60);
-    println!("Number of trains: {}", route.iter().map(|(id, _)| id).cloned().collect::<HashSet<_>>().len())
+    // for stop in route.iter() {
+    //     println!("{:?}", stop);
+    // }
+
+    // let duration = route.last().unwrap().1.1.time - start_date;
+    // println!("Time: {:0>2}:{:0>2}", duration.num_hours(), duration.num_minutes() % 60);
+    // println!("Number of trains: {}", route.iter().map(|(id, _)| id).cloned().collect::<HashSet<_>>().len())
 }
