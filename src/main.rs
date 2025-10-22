@@ -1,10 +1,11 @@
-use std::{cmp::Reverse, collections::{btree_map, BTreeMap, BinaryHeap, HashMap}, ops::RangeInclusive};
+use std::{cmp::Reverse, collections::{btree_map, BTreeMap, BinaryHeap, HashMap}, f64, ops::RangeInclusive};
 use chrono_tz::{Europe::London, Tz};
 use dotenvy::dotenv;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use rdkafka::{config::RDKafkaLogLevel, consumer::{CommitMode, Consumer, StreamConsumer}, error::KafkaResult, message::Headers, ClientConfig, Message};
 use roxmltree::{Document, Node};
-use sqlx::{postgres::PgPoolOptions, Postgres, Transaction};
+use smallvec::SmallVec;
+use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
 
 mod path;
 
@@ -44,6 +45,7 @@ async fn receive2() -> KafkaResult<()> {
 
                 println!("key: '{:?}', payload: {:?}, topic: {}, partition: {}, offset: {}, timestamp: {:?}",
                       String::from_utf8(m.key().unwrap().into()).unwrap(), payload, m.topic(), m.partition(), m.offset(), m.timestamp());
+
                 if let Some(headers) = m.headers() {
                     for header in headers.iter() {
                         println!("  Header {:#?}: {:?}", header.key, header.value);
@@ -103,13 +105,23 @@ fn get<'a>(node: &Node<'a, '_>, attr: &str) -> &'a str {
     node.attribute(attr).unwrap()
 }
 
-async fn add_journey(conn: &mut Transaction<'static, Postgres>, rid: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
+async fn add_journey(conn: &mut Transaction<'static, Postgres>, rid: &str, train_id: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
+    sqlx::query!("
+        INSERT INTO train (train_id) VALUES ($1) ON CONFLICT DO NOTHING
+    ", train_id).execute(&mut **conn).await?;
+
     Ok(sqlx::query!("
-        INSERT INTO journey (rid, date) VALUES ($1, $2) ON CONFLICT DO NOTHING
-    ", rid, date)
+        INSERT INTO journey (rid, date, train_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+    ", rid, date, train_id)
     .execute(&mut **conn)
     .await?
     .rows_affected() == 1)
+}
+
+struct JourneyLeg {
+    rid: String,
+    departure: Departure,
+    arrival: Arrival,
 }
 
 async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, rid: &str, departure: Departure, arrival: Arrival) -> Result<(), sqlx::Error> {
@@ -126,15 +138,10 @@ async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, rid: &
     Ok(())
 }
 
-async fn parse(doc: &Document<'_>) -> Result<(), sqlx::Error> {
+async fn parse(conn: &PgPool, doc: &Document<'_>) -> Result<(), sqlx::Error> {
     let pportNode = doc.root()
         .first_child()
         .unwrap();
-
-    let conn = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&std::env::var("DATABASE_URL").unwrap())
-        .await?;
 
     fn parse_date_pair(date: &mut NaiveDate, depart_time: &str, arrive_time: &str) -> (DateTime<Tz>, DateTime<Tz>) {
         let time_fmt_string = |time: &str| match time.len() {
@@ -168,10 +175,11 @@ async fn parse(doc: &Document<'_>) -> Result<(), sqlx::Error> {
             && node.attribute("deleted").map(|x| x == "false").unwrap_or(true)
         ) {
             let rid = journey.attribute("rid").unwrap();
+            let train_id = journey.attribute("trainId").unwrap();
             let mut date = NaiveDate::parse_from_str(journey.attribute("ssd").unwrap(), "%Y-%m-%d").unwrap();
             let mut tx = conn.begin().await?;
 
-            if !add_journey(&mut tx, rid, date).await? {
+            if !add_journey(&mut tx, rid, train_id, date).await? {
                 // println!("journey {} already exists", rid);
                 continue;
             }
@@ -237,44 +245,48 @@ fn build_range(id: &str, start_time: DateTime<Tz>, end_time: DateTime<Tz>) -> Ra
     Arrival{ id: id.to_string(), time: start_time }..=Arrival{ id: id.to_string(), time: end_time }
 }
 
-fn get_neighbors<'a>(map: btree_map::Range<'a, Arrival, Journey>, start_time: DateTime<Tz>) -> impl Iterator<Item = (Departure, Arrival, TimeDelta)> {
-    map
-        .into_iter()
-        .filter_map(
-            move |(_, Journey { locations, rid: _ })| 
-                if let (Some(current), Some(next)) = (locations.first(), locations.get(1)) {
-                    if let (Some(departs), Some(arrives)) = (current.departs, next.arrives) {
-                        Some((
-                            Departure { id: current.id.clone(), time: departs },
-                            Arrival { id: next.id.clone(), time: arrives }, 
-                            arrives - start_time,
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-    )
+async fn get_neighbors(conn: &PgPool, loc: &str, start_time: DateTime<Tz>) -> Result<Vec<JourneyLeg>, sqlx::Error> {
+    Ok(sqlx::query!(
+    r#"
+    SELECT * from (
+        SELECT 
+            rid,
+            depart_loc,
+            arrive_loc,
+            depart_time,
+            arrive_time,
+            RANK() OVER(PARTITION BY arrive_loc ORDER BY depart_time ASC) AS r
+        FROM journey_leg 
+        WHERE depart_loc = $1 
+        AND depart_time >= $2
+        ORDER BY depart_time ASC
+    ) t WHERE t.r = 1
+    "#, loc, start_time)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|rec| 
+        JourneyLeg  { 
+            rid: rec.rid,
+            arrival: Arrival { id: rec.arrive_loc, time: rec.arrive_time.with_timezone(&London) }, 
+            departure: Departure { id:  rec.depart_loc, time: rec.depart_time.with_timezone(&London) }, 
+        })
+    .collect::<Vec<_>>())
 }
 
-fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &str, start_time: DateTime<Tz>) -> Vec<(String, Leg)> {
+async fn shortest_route<'a>(conn: &PgPool, start: &str, end: &str, start_time: DateTime<Tz>) -> Result<Vec<(String, Leg)>, sqlx::Error> {
     fn reconstruct_path<'a>(
-        map: &'a BTreeMap<Arrival, Journey>,
-        legs: &HashMap<(String, String), Leg>,
+        legs: &HashMap<(String, String), (String, Leg)>,
         came_from: &HashMap<String, String>,
         mut current: String
     ) -> Vec<(String, Leg)> {
         let mut path = vec![];
 
         while let Some(node) = came_from.get(&current) {
-            let departure = legs.get(&(node.clone(), current))
+            let (rid, departure) = legs.get(&(node.clone(), current))
                 .cloned()
                 .unwrap();
-            path.push((
-                map.get(&departure.1).map(|x| x.rid.clone()).unwrap_or_default(),
-                departure.clone(), 
-            ));
+            path.push((rid, departure.clone()));
             current = node.clone();
         };
     
@@ -292,16 +304,16 @@ fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &st
     let mut legs = HashMap::new();
     // let mut arrivals: HashMap<_, _> = HashMap::new();
     
-    while let Some(Reverse((duration, current))) = discovered.pop() {        
+    while let Some(Reverse((duration, current))) = discovered.pop() {   
+        println!("{} {:?}", duration.num_minutes(), current);
         if current == end {
-            return reconstruct_path(&map, &legs, &came_from, current)
+            return Ok(reconstruct_path(&legs, &came_from, current))
         }
 
-        let range = map.range(
-            build_range(&current, start_time + duration, start_time + duration + Duration::hours(3))
-        );
+        for JourneyLeg { rid, departure: current_departure, arrival: neighbor } 
+            in get_neighbors(conn, &current, start_time + duration).await? {
 
-        for (current_departure, neighbor, distance) in get_neighbors(range, start_time + duration) {
+            let distance = neighbor.time - (start_time + duration);
             let tentative_gScore = gScore
                 .get(&current)
                 .map(|gScore| *gScore + distance)
@@ -309,7 +321,7 @@ fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &st
 
             if tentative_gScore < *gScore.get(&neighbor.id).unwrap_or(&Duration::MAX) {
                 came_from.insert(neighbor.id.clone(), current.to_string());
-                legs.insert((current.clone(), neighbor.id.clone()), Leg(current_departure, neighbor.clone()));
+                legs.insert((current.clone(), neighbor.id.clone()), (rid, Leg(current_departure, neighbor.clone())));
                 gScore.insert(neighbor.id.clone(), tentative_gScore);
                 discovered.push(Reverse((tentative_gScore, neighbor.id.clone())));
             }
@@ -319,21 +331,124 @@ fn shortest_route<'a>(map: &'a BTreeMap<Arrival, Journey>, start: &str, end: &st
     unreachable!("No route between {} and {} starting at {} exists", start, end, start_time)
 }
 
+struct Coord(f64, f64);
+
+fn haversine(x: Coord, y: Coord) -> f64 {
+    let sin2 = |x| {
+        let y = f64::sin(x);
+        y * y
+    };
+
+    const RADIUS: f64 = 6371.2;
+    
+    RADIUS * 2. * f64::asin( 
+        f64::sqrt( 
+            sin2((x.0 - y.0) / 2.)
+            + f64::cos(x.0) * f64::cos(y.0) * sin2((x.1 - y.1) / 2.)
+        )
+    )
+}
+
+fn to_coord(long: f64, lat: f64) -> Coord {
+    let to_rad = |x| x * f64::consts::PI / 180.;
+    
+    Coord(to_rad(long), to_rad(lat))
+}
+
+fn get_child_of_name<'a, 'input>(node: Node<'a, 'input>, name: &'_ str) -> Option<Node<'a, 'input>> {
+    node.children().find(|x| x.has_tag_name(name))
+}
+
+fn get_children_of_name<'a, 'input>(node: Node<'a, 'input>, name: &'_ str) -> impl Iterator<Item = Node<'a, 'input>> {
+    node.children().filter(move |x| x.has_tag_name(name))
+}
+
+struct StopPoint<'a> {
+    tiploc_ref: &'a str,
+    long: f64,
+    lat: f64,
+}
+
+fn parse_stop_point<'a, 'input>(node: Node<'a, 'input>) -> Option<StopPoint<'a>> {
+    let mut tiploc_ref = None;
+    let mut long: Option<&str> = None;
+    let mut lat: Option<&str> = None;
+    for child in node.descendants() {
+        if child.has_tag_name("StopType") {
+            println!("{:?}", child.first_child().and_then(|s| s.text()));
+        }
+        if child.has_tag_name("Longitude") {
+            long = child.text();
+        } else if child.has_tag_name("Latitude") {
+            lat = child.text();
+        } else if child.has_tag_name("TiplocRef") {
+            tiploc_ref = child.first_child().and_then(|s| s.text());
+        } else if child.has_tag_name("StopType") && child.first_child().and_then(|s| s.text()).map(|s| s.trim()) != Some("RLY") {
+            return None;
+        }
+    }
+    
+    if let (Some(tiploc_ref), Some(Ok(long)), Some(Ok(lat))) = (tiploc_ref, long.map(|x| x.parse::<f64>()), lat.map(|x| x.parse::<f64>())) {
+        Some(StopPoint { tiploc_ref: tiploc_ref, long: long, lat: lat })
+    } else {
+        None
+    }
+}
+
+async fn parse_naptan_locations(conn: &PgPool) -> Result<(), sqlx::Error> {
+    let text = std::fs::read_to_string("data/NaPTAN.xml").unwrap();
+    let doc = roxmltree::Document::parse(&text).unwrap();
+
+    for stopPoints in get_children_of_name(doc.root_element(), "StopPoints") {
+        for stopPoint in get_children_of_name(stopPoints, "StopPoint") {
+            if let Some(StopPoint { tiploc_ref, lat, long }) = parse_stop_point(stopPoint) {
+                println!("{} {} {}", tiploc_ref, lat, long);
+                if let Err(err) = sqlx::query!(r#"
+                    INSERT INTO location_long_lat (tpl, lat, long) VALUES ( $1, $2, $3 )
+                "#, tiploc_ref, lat, long).execute(conn).await {
+                    println!("{}", err);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     dotenv().ok();
-    let text = std::fs::read_to_string("data/PPTimetable_20250412020500_v8.xml").unwrap();
-    let doc = roxmltree::Document::parse(&text).unwrap();
-    
-    // let heap = parse(&doc).collect::<BinaryHeap<_>>();
 
-    parse(&doc).await?;
+    // println!("{}", haversine(
+    //     to_coord(50.874614, 0.005115),
+    //     to_coord(52.292155, -1.535699),
+    // ));
+
+    // println!("{}", haversine(
+    //     to_coord(38.898, -77.037),
+    //     to_coord(48.858, 2.294),
+    // ));
+    // receive2().await.unwrap();
+
+    let conn = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await?;
+
+    // parse_naptan_locations(&conn).await?;
+
+    // return Ok(());
+
+    // let heap = parse(&doc).collect::<BinaryHeap<_>>();
+    let date = NaiveDate::from_ymd_opt(2025, 6, 29).unwrap();
+    let time  = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+    let start_date = London.from_local_datetime(&NaiveDateTime::new(date, time)).unwrap();
+
+    // parse(&conn, &doc).await?;
+    shortest_route(&conn, "LMNGTNS", "LEWES", start_date).await?.iter().for_each(|(rid, leg)| println!("{:?}", (rid,leg)));
     Ok(())
 
     // let map = build_to_map(parse(&doc));
-    // let date = NaiveDate::from_ymd_opt(2025, 4, 12).unwrap();
-    // let time  = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
-    // let start_date = NaiveDateTime::new(date, time);
 
     // let range = map.range(build_range(
     //     "LMNGTNS", 

@@ -1,0 +1,1 @@
+DROP VIEW journey_leg_train;

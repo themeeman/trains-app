@@ -1,0 +1,1 @@
+DROP TABLE public.location_long_lat;
