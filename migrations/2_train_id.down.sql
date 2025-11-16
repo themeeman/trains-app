@@ -1,1 +1,2 @@
-alter table journey_leg drop train_id;
+alter table journey drop train_id;
+drop table train;

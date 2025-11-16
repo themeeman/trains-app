@@ -1,6 +1,6 @@
 use std::{cmp::Reverse, collections::{BinaryHeap, HashMap}};
 
-use chrono::{DateTime, Duration};
+use chrono::{DateTime, Duration, NaiveDate};
 use chrono_tz::{Europe::London, Tz};
 use sqlx::PgPool;
 use trains::{Arrival, Departure, JourneyLeg, Leg};
@@ -11,7 +11,8 @@ async fn get_neighbors(conn: &PgPool, loc: &str, start_time: DateTime<Tz>) -> Re
     r#"
     SELECT * from (
         SELECT 
-            rid,
+            train_id,
+            date,
             depart_loc,
             arrive_loc,
             depart_time,
@@ -33,7 +34,7 @@ async fn get_neighbors(conn: &PgPool, loc: &str, start_time: DateTime<Tz>) -> Re
     .into_iter()
     .map(|rec| 
         JourneyLeg  { 
-            rid: rec.rid,
+            rid: (rec.train_id, rec.date),
             arrival: Arrival { id: rec.arrive_loc, time: rec.arrive_time.with_timezone(&London), position: (rec.arrive_long, rec.arrive_lat) }, 
             departure: Departure { id:  rec.depart_loc, time: rec.depart_time.with_timezone(&London), position: (rec.depart_long, rec.depart_lat) }, 
         })
@@ -54,19 +55,19 @@ async fn get_pos(conn: &PgPool, loc: &str) -> Result<(f64, f64), sqlx::Error> {
     .map(|rec| (rec.long, rec.lat))
 }
 
-pub async fn shortest_route<'a>(conn: &PgPool, start: &str, end: &str, start_time: DateTime<Tz>) -> Result<Vec<(String, Leg)>, sqlx::Error> {
+pub async fn shortest_route<'a>(conn: &PgPool, start: &str, end: &str, start_time: DateTime<Tz>) -> Result<Vec<((String, NaiveDate), Leg)>, sqlx::Error> {
     fn reconstruct_path<'a>(
-        legs: &HashMap<(String, String), (String, Leg)>,
+        legs: &HashMap<(String, String), ((String, NaiveDate), Leg)>,
         came_from: &HashMap<String, String>,
         mut current: String
-    ) -> Vec<(String, Leg)> {
+    ) -> Vec<((String, NaiveDate), Leg)> {
         let mut path = vec![];
 
         while let Some(node) = came_from.get(&current) {
             let (rid, departure) = legs.get(&(node.clone(), current))
                 .cloned()
                 .unwrap();
-            path.push((rid, departure.clone()));
+            path.push((rid, departure));
             current = node.clone();
         };
     

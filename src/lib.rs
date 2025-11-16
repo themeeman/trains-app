@@ -1,8 +1,8 @@
-use chrono::DateTime;
+use chrono::{DateTime, NaiveDate};
 use chrono_tz::Tz;
 
 pub struct JourneyLeg {
-    pub rid: String,
+    pub rid: (String, NaiveDate),
     pub departure: Departure,
     pub arrival: Arrival,
 }

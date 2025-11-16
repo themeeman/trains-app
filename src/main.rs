@@ -1,10 +1,12 @@
-use std::{collections::{HashMap, HashSet}, ops::RangeInclusive};
+use std::{collections::{HashMap, HashSet}, fs::File, io::{self, BufRead}, ops::RangeInclusive};
+use aws_config::BehaviorVersion;
 use chrono_tz::{Europe::London, Tz};
 use dotenvy::dotenv;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use rdkafka::{config::RDKafkaLogLevel, consumer::{CommitMode, Consumer, StreamConsumer}, error::KafkaResult, message::Headers, ClientConfig, Message};
 use roxmltree::Node;
 use sqlx::postgres::PgPoolOptions;
+use aws_sdk_s3::Client;
 
 mod naptan;
 mod timetable;
@@ -113,9 +115,100 @@ fn build_range(id: &str, start_time: DateTime<Tz>, end_time: DateTime<Tz>) -> Ra
     (id.to_string(), start_time)..=(id.to_string(), end_time) 
 }
 
+fn parse_journey(iter: &mut impl Iterator<Item = String>) -> Option<()> {
+    let basic_sched = iter.next()?;
+
+    fn parse_date(str: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(str, "%y%m%d").unwrap()
+    }
+
+    fn parse_hm_time(str: &str) -> NaiveTime {
+        NaiveTime::parse_from_str(str, "%H%M").unwrap()
+    }
+
+    if basic_sched.starts_with("BS") {
+        if &basic_sched[2..3] == "N" {
+            let uid = &basic_sched[3..9];
+            let from_date = parse_date(&basic_sched[9..15]);
+            let to_date = parse_date(&basic_sched[15..21]);
+            let days_of_week = &basic_sched[21..28];
+            
+            iter.next(); // extra data
+
+            let origin = iter.next()?;
+            if !origin.starts_with("LO") {
+                return None;
+            }
+
+            let mut depart_tiploc = &origin[2..9];
+            let mut depart_time = parse_hm_time(&origin[10..14]);
+            if &origin[14..15] == "H" {
+                depart_time += Duration::seconds(30);
+            }
+
+            for row in iter.take_while(|s| !s.starts_with("LT")) {
+                let arrive_loc = &row[2..9];
+
+                if &row[15..19] != "    " {                
+                    let arrive_time = parse_hm_time(&row[15..19]);
+
+                    // timetable::add_journey_leg();
+
+                    let depart = London.from_local_datetime(
+                        &NaiveDateTime::new(from_date, depart_time)
+                    ).unwrap();
+                }
+            }
+        }
+    }
+
+    Some(())
+}
+
+fn parse_timetable() {
+    let file = File::open("./data/RJTTF652MCA.txt").unwrap();
+
+    let mut iter = io::BufReader::new(file).lines().map_while(Result::ok);
+
+
+    parse_journey(&mut iter);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     dotenv().unwrap();
+
+    // receive2().await;
+
+    // return Ok(());
+
+    // let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+    // let client = aws_sdk_s3::Client::new(&config);
+
+    // let mut objects = client
+    //     .list_objects_v2()
+    //     .bucket("darwin-timetables")
+    //     .max_keys(10)
+    //     .into_paginator()
+    //     .send();
+
+    // let mut size = 0i64;
+
+    //  while let Some(result) = objects.next().await {
+    //     match result {
+    //         Ok(output) => {
+    //             for object in output.contents() {
+    //                 size += object.size.unwrap_or(0);
+    //             }
+    //         }
+    //         Err(err) => {
+    //             eprintln!("{err:?}")
+    //         }
+    //     }
+    // }
+
+    // println!("{size}");
+    // return Ok(());
 
     // println!("{}", haversine(
     //     to_coord(50.874614, 0.005115),
@@ -133,12 +226,21 @@ async fn main() -> Result<(), sqlx::Error> {
         .connect(&std::env::var("DATABASE_URL").unwrap())
         .await?;
 
-    // parse_naptan_locations(&conn).await?;
+    // let text = std::fs::read_to_string("data/PPTimetable_20251022020500_v8.xml").unwrap();
+    // let doc = roxmltree::Document::parse(&text).unwrap();
+
+    // timetable::parse(&conn, &doc).await?;
+    // return Ok(());
+
+
+    // naptan::parse_naptan_locations(&conn).await?;
 
     // return Ok(());
 
     // let heap = parse(&doc).collect::<BinaryHeap<_>>();
     let date = NaiveDate::from_ymd_opt(2025, 10, 22).unwrap();
+    let date2 = NaiveDate::from_ymd_opt(2025, 11, 22).unwrap();
+
     let time  = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
     let start_date = London.from_local_datetime(&NaiveDateTime::new(date, time)).unwrap();
     // let text = std::fs::read_to_string("data/PPTimetable_20251022020500_v8.xml").unwrap();
@@ -147,7 +249,7 @@ async fn main() -> Result<(), sqlx::Error> {
     // parse(&conn, &doc).await?;
     // return Ok(());
 
-    let route = route::shortest_route(&conn, "LEWES", "LMNGTNS", start_date).await?;
+    let route = route::shortest_route(&conn, "EUSTON", "LEWES", start_date).await?;
     
     for (rid, leg) in route.iter() {
         println!("{:?}", (rid,leg));
@@ -157,7 +259,6 @@ async fn main() -> Result<(), sqlx::Error> {
     println!("{}", duration.num_minutes());
     println!("Time: {:0>2}:{:0>2}", duration.num_hours(), duration.num_minutes() % 60);
     println!("Number of trains: {}", route.iter().map(|(id, _)| id).cloned().collect::<HashSet<_>>().len());
-
 
     Ok(())
 

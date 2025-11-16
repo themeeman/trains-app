@@ -5,21 +5,21 @@ use sqlx::{PgPool, Postgres, Transaction};
 use trains::{Arrival, Departure};
 
 
-async fn add_journey(conn: &mut Transaction<'static, Postgres>, rid: &str, train_id: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
+async fn add_journey(conn: &mut Transaction<'static, Postgres>, train_id: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
     sqlx::query!("
         INSERT INTO train (train_id) VALUES ($1) ON CONFLICT DO NOTHING
     ", train_id).execute(&mut **conn).await?;
 
     Ok(sqlx::query!("
-        INSERT INTO journey (rid, date, train_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
-    ", rid, date, train_id)
+        INSERT INTO journey (train_id, date) VALUES ($1, $2) ON CONFLICT DO NOTHING
+    ", train_id, date)
     .execute(&mut **conn)
     .await?
     .rows_affected() == 1)
 }
 
 
-async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, rid: &str, departure: Departure, arrival: Arrival) -> Result<(), sqlx::Error> {
+async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, train_id: &str, date: NaiveDate, departure: Departure, arrival: Arrival) -> Result<(), sqlx::Error> {
     sqlx::query!("
         INSERT INTO location (tpl) VALUES ($1) ON CONFLICT DO NOTHING
     ", arrival.id).execute(&mut **conn).await?;
@@ -27,13 +27,13 @@ async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, rid: &
         INSERT INTO location (tpl) VALUES ($1) ON CONFLICT DO NOTHING
     ", departure.id).execute(&mut **conn).await?;
     sqlx::query!("
-        INSERT INTO journey_leg (rid, depart_loc, arrive_loc, depart_time, arrive_time) VALUES ($1, $2, $3, $4, $5)
-    ", rid, departure.id, arrival.id, departure.time, arrival.time).execute(&mut **conn).await?;
+        INSERT INTO journey_leg (train_id, depart_loc, arrive_loc, depart_time, arrive_time, date) VALUES ($1, $2, $3, $4, $5, $6)
+    ", train_id, departure.id, arrival.id, departure.time, arrival.time, date).execute(&mut **conn).await?;
 
     Ok(())
 }
 
-async fn parse(conn: &PgPool, doc: &Document<'_>) -> Result<(), sqlx::Error> {
+pub async fn parse(conn: &PgPool, doc: &Document<'_>) -> Result<(), sqlx::Error> {
     let pportNode = doc.root()
         .first_child()
         .unwrap();
@@ -69,12 +69,12 @@ async fn parse(conn: &PgPool, doc: &Document<'_>) -> Result<(), sqlx::Error> {
             node.attribute("isPassengerSvc").map(|x| x == "true").unwrap_or(true)
             && node.attribute("deleted").map(|x| x == "false").unwrap_or(true)
         ) {
-            let rid = journey.attribute("rid").unwrap();
-            let train_id = journey.attribute("trainId").unwrap();
-            let mut date = NaiveDate::parse_from_str(journey.attribute("ssd").unwrap(), "%Y-%m-%d").unwrap();
+            let train_id = journey.attribute("uid").unwrap();
+            let date = NaiveDate::parse_from_str(journey.attribute("ssd").unwrap(), "%Y-%m-%d").unwrap();
+            let mut current_date = date;
             let mut tx = conn.begin().await?;
 
-            if !add_journey(&mut tx, rid, train_id, date).await? {
+            if !add_journey(&mut tx, train_id, date).await? {
                 // println!("journey {} already exists", rid);
                 continue;
             }
@@ -90,18 +90,19 @@ async fn parse(conn: &PgPool, doc: &Document<'_>) -> Result<(), sqlx::Error> {
 
             for (departure, arrival) in stops.clone().zip(stops.skip(1)) {
                 if departure.attribute("wtd").is_none() || arrival.attribute("wta").is_none() {
-                    println!("Missing wtd or wta on journey {}", rid);
+                    println!("Missing wtd or wta on journey {}", train_id);
                     continue;
                 }
 
                 let (depart_time, arrive_time) = parse_date_pair(
-                    &mut date, 
+                    &mut current_date, 
                     departure.attribute("wtd").unwrap(), 
                     arrival.attribute("wta").unwrap(),
                 );
                 add_journey_leg(
                     &mut tx, 
-                    rid, 
+                    train_id,
+                    date, 
                     Departure { 
                         id: departure.attribute("tpl").unwrap().to_string(), 
                         time: depart_time,
