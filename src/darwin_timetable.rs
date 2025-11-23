@@ -1,34 +1,82 @@
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
-use chrono_tz::{Europe::London, Tz};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone};
+use chrono_tz::{Europe::London, OffsetComponents, Tz, TzOffset};
 use roxmltree::Document;
 use sqlx::{PgPool, Postgres, Transaction};
-use trains::{Arrival, Departure};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleType {
+    Permanent,
+    Overlay,
+    New,
+}
 
 
-async fn add_journey(conn: &mut Transaction<'static, Postgres>, train_id: &str, date: NaiveDate) -> Result<bool, sqlx::Error> {
+impl ScheduleType {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ScheduleType::Permanent => "permanent",
+            ScheduleType::Overlay => "overlay",
+            ScheduleType::New => "new",
+        }
+    }
+}
+
+pub async fn add_journey(
+    conn: &mut Transaction<'static, Postgres>, 
+    train_id: &str,
+    start_date: NaiveDate, 
+    schedule_type: ScheduleType,
+) -> Result<bool, sqlx::Error> {
     sqlx::query!("
         INSERT INTO train (train_id) VALUES ($1) ON CONFLICT DO NOTHING
     ", train_id).execute(&mut **conn).await?;
 
     Ok(sqlx::query!("
-        INSERT INTO journey (train_id, date) VALUES ($1, $2) ON CONFLICT DO NOTHING
-    ", train_id, date)
+        INSERT INTO journey (train_id, start_date, schedule_type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+    ", train_id, start_date, schedule_type.as_str())
+    .execute(&mut **conn)
+    .await?
+    .rows_affected() == 1)
+}
+pub async fn add_journey_date(
+    conn: &mut Transaction<'static, Postgres>, 
+    train_id: &str,
+    start_date: NaiveDate, 
+    schedule_type: ScheduleType,
+    date: NaiveDate,
+    offset: i16,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query!("
+        INSERT INTO journey_date (train_id, start_date, schedule_type, date, utc_offset) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING
+    ", train_id, start_date, schedule_type.as_str(), date, offset)
     .execute(&mut **conn)
     .await?
     .rows_affected() == 1)
 }
 
-
-async fn add_journey_leg(conn: &mut sqlx::Transaction<'static, Postgres>, train_id: &str, date: NaiveDate, departure: Departure, arrival: Arrival) -> Result<(), sqlx::Error> {
+pub async fn add_journey_leg(
+    conn: &mut sqlx::Transaction<'static, Postgres>,
+    train_id: &str,
+    start_date: NaiveDate, 
+    depart_tiploc: &str, 
+    depart_time: NaiveTime,
+    arrive_tiploc: &str,
+    arrive_time: NaiveTime,
+    schedule_type: ScheduleType,
+    depart_day: i16,
+    arrive_day: i16,
+) -> Result<(), sqlx::Error> {
+    // println!("{train_id} {date} {depart_tiploc} {depart_time} {arrive_tiploc} {arrive_time}");
     sqlx::query!("
         INSERT INTO location (tpl) VALUES ($1) ON CONFLICT DO NOTHING
-    ", arrival.id).execute(&mut **conn).await?;
+    ", depart_tiploc).execute(&mut **conn).await?;
     sqlx::query!("
         INSERT INTO location (tpl) VALUES ($1) ON CONFLICT DO NOTHING
-    ", departure.id).execute(&mut **conn).await?;
+    ", arrive_tiploc).execute(&mut **conn).await?;
     sqlx::query!("
-        INSERT INTO journey_leg (train_id, depart_loc, arrive_loc, depart_time, arrive_time, date) VALUES ($1, $2, $3, $4, $5, $6)
-    ", train_id, departure.id, arrival.id, departure.time, arrival.time, date).execute(&mut **conn).await?;
+        INSERT INTO journey_leg (train_id, depart_loc, arrive_loc, depart_time, arrive_time, start_date, arrive_time_date, depart_time_date, schedule_type)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ", train_id, depart_tiploc, arrive_tiploc, depart_time, arrive_time, start_date, depart_day, arrive_day, schedule_type.as_str()).execute(&mut **conn).await?;
 
     Ok(())
 }
@@ -103,16 +151,10 @@ pub async fn parse(conn: &PgPool, doc: &Document<'_>) -> Result<(), sqlx::Error>
                     &mut tx, 
                     train_id,
                     date, 
-                    Departure { 
-                        id: departure.attribute("tpl").unwrap().to_string(), 
-                        time: depart_time,
-                        position: (0., 0.),
-                    }, 
-                    Arrival { 
-                        id: arrival.attribute("tpl").unwrap().to_string(), 
-                        time: arrive_time,
-                        position: (0., 0.),
-                    }, 
+                    departure.attribute("tpl").unwrap(), 
+                    depart_time,
+                    arrival.attribute("tpl").unwrap(), 
+                    arrive_time,
                 ).await?;
             }
 

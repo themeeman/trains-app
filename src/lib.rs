@@ -23,3 +23,5 @@ pub struct Departure {
     pub time: DateTime<Tz>,
     pub position: (f64, f64),
 }
+
+pub mod darwin_timetable;

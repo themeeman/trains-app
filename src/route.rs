@@ -5,7 +5,6 @@ use chrono_tz::{Europe::London, Tz};
 use sqlx::PgPool;
 use trains::{Arrival, Departure, JourneyLeg, Leg};
 
-
 async fn get_neighbors(conn: &PgPool, loc: &str, start_time: DateTime<Tz>) -> Result<impl Iterator<Item = JourneyLeg>, sqlx::Error> {
     Ok(sqlx::query!(
     r#"
@@ -143,7 +142,7 @@ fn haversine(x: Coord, y: Coord) -> f64 {
     )
 }
 
-fn to_coord(pos:  (f64, f64)) -> Coord {
+fn to_coord(pos: (f64, f64)) -> Coord {
     let to_rad = |x| x * std::f64::consts::PI / 180.;
     
     Coord(to_rad(pos.0), to_rad(pos.1))

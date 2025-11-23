@@ -23,3 +23,6 @@ typed-arena = "2.0.2"
 
 [[bin]]
 name = "migrations"
+
+[[bin]]
+name = "ingest_timetable"
