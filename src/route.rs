@@ -1,41 +1,42 @@
 use std::{cmp::Reverse, collections::{BinaryHeap, HashMap}};
 
-use chrono::{DateTime, Duration, NaiveDate};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime};
 use chrono_tz::{Europe::London, Tz};
 use sqlx::PgPool;
 use trains::{Arrival, Departure, JourneyLeg, Leg};
 
-async fn get_neighbors(conn: &PgPool, loc: &str, start_time: DateTime<Tz>) -> Result<impl Iterator<Item = JourneyLeg>, sqlx::Error> {
+async fn get_neighbors(conn: &PgPool, loc: &str, start_time: NaiveDateTime) -> Result<impl Iterator<Item = JourneyLeg>, sqlx::Error> {
     Ok(sqlx::query!(
     r#"
-    SELECT * from (
-        SELECT 
-            train_id,
-            date,
-            depart_loc,
-            arrive_loc,
-            depart_time,
-            arrive_time,
+        select * from (
+        select 
+            schedule.train_id, 
+            schedule.utc_offset,
+            schedule.start_date,
+            schedule.depart_loc,
+            schedule.arrive_loc,
+            schedule.depart_date,
+            schedule.arrive_date,
             depart_pos.long as depart_long,
             depart_pos.lat as depart_lat,
             arrive_pos.long as arrive_long,
             arrive_pos.lat as arrive_lat,
-            RANK() OVER(PARTITION BY arrive_loc ORDER BY depart_time ASC) AS r
-        FROM journey_leg
-        INNER JOIN location_long_lat depart_pos ON depart_pos.tpl = journey_leg.depart_loc
-        INNER JOIN location_long_lat arrive_pos ON arrive_pos.tpl = journey_leg.arrive_loc
-        WHERE depart_loc = $1 AND depart_time >= $2
-        ORDER BY depart_time ASC
-    ) t WHERE t.r = 1
-    "#, loc, start_time)
+            RANK() OVER(PARTITION BY arrive_loc ORDER BY arrive_date) AS r
+        from schedule 
+        INNER JOIN location_long_lat depart_pos ON depart_pos.tpl = schedule.depart_loc
+        INNER JOIN location_long_lat arrive_pos ON arrive_pos.tpl = schedule.arrive_loc
+        where schedule.depart_date >= $1 and schedule.depart_date <= $1 + (interval '6 hours') and schedule.depart_loc = $2
+        order by schedule.depart_date
+        ) t where t.r = 1
+    "#, start_time, loc)
     .fetch_all(conn)
     .await?
     .into_iter()
     .map(|rec| 
         JourneyLeg  { 
-            rid: (rec.train_id, rec.date),
-            arrival: Arrival { id: rec.arrive_loc, time: rec.arrive_time.with_timezone(&London), position: (rec.arrive_long, rec.arrive_lat) }, 
-            departure: Departure { id:  rec.depart_loc, time: rec.depart_time.with_timezone(&London), position: (rec.depart_long, rec.depart_lat) }, 
+            rid: (rec.train_id.unwrap(), rec.start_date.unwrap()),
+            arrival: Arrival { id: rec.arrive_loc.unwrap(), time: rec.arrive_date.unwrap(), position: (rec.arrive_long, rec.arrive_lat) },
+            departure: Departure { id:  rec.depart_loc.unwrap(), time: rec.depart_date.unwrap(), position: (rec.depart_long, rec.depart_lat) },
         })
     )
 }
@@ -54,7 +55,7 @@ async fn get_pos(conn: &PgPool, loc: &str) -> Result<(f64, f64), sqlx::Error> {
     .map(|rec| (rec.long, rec.lat))
 }
 
-pub async fn shortest_route<'a>(conn: &PgPool, start: &str, end: &str, start_time: DateTime<Tz>) -> Result<Vec<((String, NaiveDate), Leg)>, sqlx::Error> {
+pub async fn shortest_route<'a>(conn: &PgPool, start: &str, end: &str, start_time: NaiveDateTime) -> Result<Vec<((String, NaiveDate), Leg)>, sqlx::Error> {
     fn reconstruct_path<'a>(
         legs: &HashMap<(String, String), ((String, NaiveDate), Leg)>,
         came_from: &HashMap<String, String>,

@@ -10,6 +10,7 @@ chrono = "0.4.40"
 chrono-tz = "0.10.3"
 dotenvy = "0.15.7"
 futures = "0.3.31"
+juniper = "0.17.0"
 openssl = "0.10.72"
 rdkafka = { version = "0.37.0", features = ["cmake-build", "ssl-vendored"] }
 reqwest = { version = "0.12", features = ["json"] }

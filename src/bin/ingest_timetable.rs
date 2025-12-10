@@ -1,10 +1,10 @@
 use std::{collections::{HashMap, HashSet}, fs::File, io::{self, BufRead}};
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Datelike, TimeZone};
-use chrono_tz::Europe::London;
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
+use chrono_tz::{Europe::London, OffsetComponents, Tz};
 use dotenvy::dotenv;
 use sqlx::{PgPool, Postgres, postgres::PgPoolOptions};
-use trains::darwin_timetable;
+use trains::darwin_timetable::{self, ScheduleType};
 
 struct DateRange(NaiveDate, NaiveDate);
 
@@ -38,13 +38,17 @@ async fn parse_journey(conn: &mut sqlx::Transaction<'static, Postgres>, iter: &m
 
     if basic_sched.starts_with("BS") {
         if &basic_sched[2..3] == "N" && &basic_sched[79..80] != "C" {
-            let mut days_offset = Duration::zero();
-
             let train_id = &basic_sched[3..9];
             // println!("{train_id}");
             let from_date = parse_date(&basic_sched[9..15]);
             let to_date = parse_date(&basic_sched[15..21]);
             let days_of_week = &basic_sched[21..28];
+            let schedule_type = match &basic_sched[79..80] {
+                "P" => ScheduleType::Permanent,
+                "O" => ScheduleType::Overlay,
+                "N" => ScheduleType::New,
+                x => unreachable!("Unexpected schedule type {x}"),
+            };
 
             let is_day_of_week = |date: &NaiveDate| {
                 let weekday = date.weekday().num_days_from_monday() as usize;
@@ -60,30 +64,33 @@ async fn parse_journey(conn: &mut sqlx::Transaction<'static, Postgres>, iter: &m
 
             let mut depart_tiploc = origin[2..9].trim().to_string();
             let mut depart_time = parse_time(&origin[10..15]);
-            let mut ignore = HashSet::new();
-            let mut utc_offsets = HashMap::new();
-            let mut num_dates = 0;
+
+            if !darwin_timetable::add_journey(conn, train_id, from_date, schedule_type).await? {
+                return Ok(())
+            }
 
             for date in DateRange(from_date, to_date).filter(is_day_of_week) {
-                num_dates += 1;
-                if !darwin_timetable::add_journey(conn, train_id, date).await? {
-                    ignore.insert(date);
-                }
-
                 let naive = NaiveDateTime::new(date, depart_time);
-                let arrive = match London.from_local_datetime(
+                let depart = match London.from_local_datetime(
                     &naive,
-                ) {
-                    chrono::offset::LocalResult::Single(time) => time,
-                    chrono::offset::LocalResult::Ambiguous(early, _) => early,
-                    chrono::offset::LocalResult::None => unreachable!("Impossible datetime detected {naive}"),
+                ) { 
+                    chrono::offset::LocalResult::Single(time) => *time.fixed_offset().offset(),
+                    chrono::offset::LocalResult::Ambiguous(early, _) => *early.fixed_offset().offset(),
+                    chrono::offset::LocalResult::None => FixedOffset::east_opt(3600).unwrap(),
                 };
-                utc_offsets.insert(date, *arrive.offset());
+
+                darwin_timetable::add_journey_date(
+                    conn, 
+                    train_id,
+                    from_date,
+                    schedule_type, 
+                    date, 
+                    depart.local_minus_utc() as i16 / 3600
+                ).await?
             }
 
-            if num_dates == ignore.len() {
-                return Ok(());
-            }
+            let mut depart_offset = 0i16;
+            let mut max_offset = 0i16;
 
             let mut destination = String::default();
 
@@ -93,85 +100,71 @@ async fn parse_journey(conn: &mut sqlx::Transaction<'static, Postgres>, iter: &m
                 if !row.starts_with("CR") && &row[15..19] != "    " {
                     let arrive_tiploc = row[2..9].trim_end();           
                     let arrive_time = parse_time(&row[10..15]);
-                    let mut this_offset = days_offset;
 
-                    for date in DateRange(from_date, to_date).filter(is_day_of_week) {
-                        if ignore.contains(&date) {
-                            continue;
+                    let arrive_offset = if arrive_time < depart_time {
+                        depart_offset + 1
+                    } else {
+                        depart_offset
+                    };
+
+                    darwin_timetable::add_journey_leg(
+                        conn, 
+                        train_id,
+                        from_date, 
+                        &depart_tiploc,
+                        depart_time,
+                        arrive_tiploc,
+                        arrive_time,
+                        schedule_type,
+                        depart_offset,
+                        arrive_offset,
+                    ).await?;
+
+                    if arrive_offset > max_offset {
+                        max_offset = arrive_offset;
+                        for date in DateRange(from_date, to_date).filter(is_day_of_week) {
+                            darwin_timetable::add_journey_date_offset(
+                                conn, 
+                                train_id, 
+                                from_date, 
+                                schedule_type, 
+                                date, 
+                                arrive_offset, 
+                                date + Duration::days(arrive_offset.into()),
+                            ).await?;
                         }
-
-                        let &utc_offset = utc_offsets.get(&date).expect(
-                            &format!("Date {date} missing from utc_offsets"));
-                        this_offset = days_offset;
-
-                        let depart = DateTime::from_naive_utc_and_offset(
-                            NaiveDateTime::new(date, depart_time),
-                            utc_offset,
-                        ) + this_offset;
-
-
-                        if arrive_time < depart_time {
-                            this_offset += Duration::days(1);
-                        }
-                        
-                        let arrive = DateTime::from_naive_utc_and_offset(
-                            NaiveDateTime::new(date, arrive_time),
-                            utc_offset,
-                        ) + this_offset;
-
-                        darwin_timetable::add_journey_leg(
-                            conn, 
-                            train_id,
-                            date, 
-                            &depart_tiploc,
-                            depart,
-                            arrive_tiploc,
-                            arrive,
-                        ).await?;
                     }
 
                     depart_tiploc = row[2..9].trim().to_string();
                     depart_time = parse_time(&row[15..20]);
-                    days_offset =  this_offset;
+                    depart_offset = arrive_offset;
                     // timetable::add_journey_leg();
                 }
+
+
             }
 
             let arrive_tiploc = destination[2..9].trim();
             let arrive_time = parse_time(&destination[10..15]);
 
-            for date in DateRange(from_date, to_date).filter(is_day_of_week) {
-                if ignore.contains(&date) {
-                    continue;
-                }
+            let arrive_offset = if arrive_time < depart_time {
+                depart_offset + 1
+            } else {
+                depart_offset
+            };
 
-                let &utc_offset = utc_offsets.get(&date).expect(
-                    &format!("Date {date} missing from utc_offsets"));
-
-                let depart = DateTime::from_naive_utc_and_offset(
-                    NaiveDateTime::new(date, depart_time),
-                    utc_offset,
-                ) + days_offset;
-
-                if arrive_time < depart_time {
-                    days_offset += Duration::days(1);
-                }
-
-                let arrive = DateTime::from_naive_utc_and_offset(
-                    NaiveDateTime::new(date, arrive_time),
-                    utc_offset,
-                ) + days_offset;
-
-                darwin_timetable::add_journey_leg(
-                    conn, 
-                    train_id,
-                    date, 
-                    &depart_tiploc,
-                    depart,
-                    arrive_tiploc,
-                    arrive,
-                ).await?;
-            }
+            darwin_timetable::add_journey_leg(
+                conn, 
+                train_id,
+                from_date, 
+                &depart_tiploc,
+                depart_time,
+                arrive_tiploc,
+                arrive_time,
+                schedule_type,
+                depart_offset,
+                arrive_offset,
+            ).await?;
         }
     }
 
@@ -179,7 +172,7 @@ async fn parse_journey(conn: &mut sqlx::Transaction<'static, Postgres>, iter: &m
 }
 
 async fn parse_timetable(conn: &PgPool) {
-    let file = File::open("./data/RJTTF652MCA.txt").unwrap();
+    let file = File::open("./data/RJTTF678MCA.txt").unwrap();
     // let file = File::open("./data/test.txt").unwrap();
 
     let mut iter = io::BufReader::new(file).lines().map_while(Result::ok).peekable();

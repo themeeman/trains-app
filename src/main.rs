@@ -181,17 +181,17 @@ async fn main() -> Result<(), sqlx::Error> {
     // return Ok(());
 
     // let heap = parse(&doc).collect::<BinaryHeap<_>>();
-    let date = NaiveDate::from_ymd_opt(2025, 11, 21).unwrap();
+    let date = NaiveDate::from_ymd_opt(2025, 12, 21).unwrap();
 
-    let time  = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
-    let start_date = London.from_local_datetime(&NaiveDateTime::new(date, time)).unwrap();
+    let time  = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+    let start_date = NaiveDateTime::new(date, time);
     // let text = std::fs::read_to_string("data/PPTimetable_20251022020500_v8.xml").unwrap();
     // let doc = roxmltree::Document::parse(&text).unwrap();
 
     // parse(&conn, &doc).await?;
     // return Ok(());
 
-    let route = route::shortest_route(&conn, "LEWES", "GRMSBYT", start_date).await?;
+    let route = route::shortest_route(&conn, "LMNGTNS", "LEWES", start_date).await?;
     
     for (rid, leg) in route.iter() {
         println!("{:?}", (rid,leg));
