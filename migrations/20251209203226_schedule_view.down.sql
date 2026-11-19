@@ -1,5 +1,3 @@
--- Add down migration script here
-DROP INDEX schedule_train_id_idx;
-DROP INDEX schedule_depart_loc_idx;
-
 DROP materialized view schedule;
+ALTER TABLE public.journey_date DROP CONSTRAINT journey_date_unique;
+DROP TABLE cancellation;

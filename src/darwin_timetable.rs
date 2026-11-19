@@ -7,6 +7,7 @@ pub enum ScheduleType {
     Permanent,
     Overlay,
     New,
+    Cancelled,
 }
 
 
@@ -16,8 +17,21 @@ impl ScheduleType {
             ScheduleType::Permanent => "permanent",
             ScheduleType::Overlay => "overlay",
             ScheduleType::New => "new",
+            ScheduleType::Cancelled => "cancelled",
         }
     }
+}
+
+pub async fn delete_journey_date(
+    conn: &mut Transaction<'static, Postgres>, 
+    train_id: &str,
+    date: NaiveDate,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!("
+        DELETE FROM journey_date WHERE train_id = $1 AND date = $2 and schedule_type in ('new', 'permanent')
+    ", train_id, date).execute(&mut **conn).await?;
+
+    Ok(())
 }
 
 pub async fn add_journey(
@@ -51,32 +65,6 @@ pub async fn add_journey_date(
     ", train_id, start_date, schedule_type.as_str(), date, offset)
     .execute(&mut **conn)
     .await?;
-
-    sqlx::query!("
-        INSERT INTO journey_date_offset (train_id, start_date, schedule_type, train_date, \"date_offset\", \"date\")
-        VALUES ($1, $2, $3, $4, 0, $4) ON CONFLICT DO NOTHING
-    ", train_id, start_date, schedule_type.as_str(), date)
-    .execute(&mut **conn)
-    .await?;
-    Ok(())
-}
-
-pub async fn add_journey_date_offset(
-    conn: &mut Transaction<'static, Postgres>,
-    train_id: &str,
-    start_date: NaiveDate, 
-    schedule_type: ScheduleType,
-    train_date: NaiveDate,
-    offset: i16,
-    date: NaiveDate,
-)-> Result<(), sqlx::Error> {
-    sqlx::query!("
-        INSERT INTO journey_date_offset (train_id, start_date, schedule_type, train_date, \"date_offset\", \"date\")
-        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING
-    ", train_id, start_date, schedule_type.as_str(), train_date, offset, date)
-    .execute(&mut **conn)
-    .await?;
-
     Ok(())
 }
 

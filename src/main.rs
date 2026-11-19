@@ -1,13 +1,10 @@
-use std::{collections::{HashMap, HashSet}, fs::File, io::{self, BufRead}, mem, ops::RangeInclusive};
-use aws_config::BehaviorVersion;
-use chrono_tz::{Europe::London, OffsetComponents, Tz, TzOffset};
+use std::{collections::HashMap, ops::RangeInclusive};
+use chrono_tz::Tz;
 use dotenvy::dotenv;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use rdkafka::{config::RDKafkaLogLevel, consumer::{CommitMode, Consumer, StreamConsumer}, error::KafkaResult, message::Headers, ClientConfig, Message};
 use roxmltree::Node;
-use sqlx::{Connection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
-use aws_sdk_s3::Client;
-use trains::Departure;
+use sqlx::postgres::PgPoolOptions;
 
 mod naptan;
 mod darwin_timetable;
@@ -61,12 +58,6 @@ async fn receive2() -> KafkaResult<()> {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Journey {
-    rid: String,
-    locations: Vec<ScheduledLocation>
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScheduledLocation {
     id: String,
@@ -112,120 +103,98 @@ fn get<'a>(node: &Node<'a, '_>, attr: &str) -> &'a str {
 //     result
 // }
 
-fn build_range(id: &str, start_time: DateTime<Tz>, end_time: DateTime<Tz>) -> RangeInclusive<(String, DateTime<Tz>)> {
-    (id.to_string(), start_time)..=(id.to_string(), end_time) 
+fn build_range(id: &str, start_time: DateTime<Tz>, end_time: DateTime<Tz>) -> RangeInclusive<(&str, DateTime<Tz>)> {
+    (id, start_time)..=(id, end_time) 
 }
-
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     dotenv().unwrap();
-
-    // receive2().await;
-
-    // return Ok(());
-
-    // let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
-    // let client = aws_sdk_s3::Client::new(&config);
-
-    // let mut objects = client
-    //     .list_objects_v2()
-    //     .bucket("darwin-timetables")
-    //     .max_keys(10)
-    //     .into_paginator()
-    //     .send();
-
-    // let mut size = 0i64;
-
-    //  while let Some(result) = objects.next().await {
-    //     match result {
-    //         Ok(output) => {
-    //             for object in output.contents() {
-    //                 size += object.size.unwrap_or(0);
-    //             }
-    //         }
-    //         Err(err) => {
-    //             eprintln!("{err:?}")
-    //         }
-    //     }
-    // }
-
-    // println!("{size}");
-    // return Ok(());
-
-    // println!("{}", haversine(
-    //     to_coord(50.874614, 0.005115),
-    //     to_coord(52.292155, -1.535699),
-    // ));
-
-    // println!("{}", haversine(
-    //     to_coord(38.898, -77.037),
-    //     to_coord(48.858, 2.294),
-    // ));
-    // receive2().await.unwrap();
-
     let conn = PgPoolOptions::new()
         .max_connections(5)
         .connect(&std::env::var("DATABASE_URL").unwrap())
         .await?;
 
-    // let text = std::fs::read_to_string("data/PPTimetable_20251022020500_v8.xml").unwrap();
-    // let doc = roxmltree::Document::parse(&text).unwrap();
+    let start_date = NaiveDateTime::parse_from_str("2026-02-02T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
 
-    // timetable::parse(&conn, &doc).await?;
-    // return Ok(());
+    let mut route = route::shortest_route(&conn, "LMNGTNS", "LEWES", start_date).await?;
 
+    // print(&route);
 
-    // naptan::parse_naptan_locations(&conn).await?;
+    route = route::reconcile_path(&conn, route).await?;
 
-    // return Ok(());
+    route::print(&route);
 
-    // let heap = parse(&doc).collect::<BinaryHeap<_>>();
-    let date = NaiveDate::from_ymd_opt(2025, 12, 21).unwrap();
+    let dt = |str| NaiveDateTime::parse_from_str(str, "%Y-%m-%dT%H:%M:%S").unwrap();
+    let d = |str| NaiveDate::parse_from_str(str, "%Y-%m-%d").unwrap();
 
-    let time  = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-    let start_date = NaiveDateTime::new(date, time);
-    // let text = std::fs::read_to_string("data/PPTimetable_20251022020500_v8.xml").unwrap();
-    // let doc = roxmltree::Document::parse(&text).unwrap();
+    // let journey = Journey { 
+    //     origin: "LMNGTNS".to_string(), 
+    //     dest: "LEWES".to_string(), 
+    //     trains: vec![
+    //         Train { 
+    //             transport: Transport::Train("C75197".to_string(), d("2026-01-03")), 
+    //             from: "LMNGTNS".to_string(), 
+    //             to: "BNBR".to_string(), 
+    //             departs: dt("2026-01-03T10:00:30"), 
+    //             arrives: dt("2026-01-03T10:16:00"), 
+    //             legs: vec![
+    //                 Leg(
+    //                     Departure { id: "LMNGTNS".to_string(), time: dt("2026-01-03T10:00:30"), position: (4462, 2405) }, 
+    //                     Arrival { id: "BNBR".to_string(), time: dt("2026-01-03T10:16:00"), position: (4317, 2653) }
+    //                 )
+    //             ] 
+    //         }, 
+    //         Train { 
+    //             transport: Train("C90779", 2026-01-03),
+    //             from: "BNBR", 
+    //             to: "MARYLBN", 
+    //             departs: 2026-01-03T10:40:00, 
+    //             arrives: 2026-01-03T11:45:00, 
+    //             legs: [
+    //                 Leg(
+    //                     Departure { id: "BNBR", time: 2026-01-03T10:40:00, position: (4586, 2231) },
+    //                     Arrival { id: "BCSTN", time: 2026-01-03T10:52:30, position: (4462, 2405) }), 
+    //                 Leg(
+    //                     Departure { id: "BCSTN", time: 2026-01-03T10:54:00, position: (4734, 2090) },
+    //                     Arrival { id: "HADMATP", time: 2026-01-03T11:05:30, position: (4586, 2231) }
+    //                 ), 
+    //                 Leg(
+    //                     Departure { id: "HADMATP", time: 2026-01-03T11:07:00, position: (4869, 1930) }, 
+    //                     Arrival { id: "HWYCOMB", time: 2026-01-03T11:19:00, position: (4734, 2090) }), 
+    //                 Leg(
+    //                     Departure { id: "HWYCOMB", time: 2026-01-03T11:20:00, position: (5275, 1820) },
+    //                     Arrival { id: "MARYLBN", time: 2026-01-03T11:45:00, position: (4869, 1930) }
+    //                 )
+    //             ] 
+    //         }, 
+    //         Train { 
+    //             transport: Other(Tube), 
+    //             from: "MARYLBN",
+    //             to: "VICTRIC",
+    //             departs: 2026-01-03T11:45:00,
+    //             arrives: 2026-01-03T12:03:00,
+    //             legs:[
+    //                 Leg(
+    //                     Departure { id: "MARYLBN", time: 2026-01-03T11:45:00, position: (5275, 1820) }, 
+    //                     Arrival { id: "VICTRIC", time: 2026-01-03T12:03:00, position: (5289, 1790) }
+    //                 )
+    //             ] 
+    //         }, 
+    //         Train { 
+    //             transport: Train("W60142", 2026-01-03), 
+    //             from: "VICTRIC", 
+    //             to: "THBDGS", 
+    //             departs: 
+    //             2026-01-03T12:05:00, 
+    //             arrives: 2026-01-03T12:43:30, 
+    //             legs: [
+    //                 Leg(
+    //                     Departure { id: "VICTRIC", time: 2026-01-03T12:05:00, position: (5272, 1755) }, Arrival { id: "CLPHMJC", time: 2026-01-03T12:11:00, position: (5289, 1790) }), Leg(Departure { id: "CLPHMJC", time: 2026-01-03T12:12:00, position: (5328, 1658) }, Arrival { id: "ECROYDN", time: 2026-01-03T12:21:30, position: (5272, 1755) }), Leg(Departure { id: "ECROYDN", time: 2026-01-03T12:23:30, position: (5287, 1413) }, Arrival { id: "GTWK", time: 2026-01-03T12:37:30, position: (5328, 1658) }), Leg(Departure { id: "GTWK", time: 2026-01-03T12:39:00, position: (5288, 1369) }, Arrival { id: "THBDGS", time: 2026-01-03T12:43:30, position: (5287, 1413) })] }, Train { transport: Train("G84492", 2026-01-03), from: "THBDGS", to: "HYWRDSH", departs: 2026-01-03T12:50:30, arrives: 2026-01-03T12:59:00, legs: [Leg(Departure { id: "THBDGS", time: 2026-01-03T12:50:30, position: (5330, 1246) }, Arrival { id: "HYWRDSH", time: 2026-01-03T12:59:00, position: (5288, 1369) })] }, Train { transport: Train("W60257", 2026-01-03), from: "HYWRDSH", to: "LEWES", departs: 2026-01-03T13:08:00, arrives: 2026-01-03T13:25:30, legs: [Leg(Departure { id: "HYWRDSH", time: 2026-01-03T13:08:00, position: (5320, 1200) }, Arrival { id: "WVLSFLD", time: 2026-01-03T13:11:30, position: (5330, 1246) }), Leg(Departure { id: "WVLSFLD", time: 2026-01-03T13:12:00, position: (5400, 1135) }, Arrival { id: "COKSBDG", time: 2026-01-03T13:20:30, position: (5320, 1200) }), Leg(Departure { id: "COKSBDG", time: 2026-01-03T13:21:00, position: (5417, 1098) }, Arrival { id: "LEWES", time: 2026-01-03T13:25:30, position: (5400, 1135) })] }] }
 
-    // parse(&conn, &doc).await?;
-    // return Ok(());
-
-    let route = route::shortest_route(&conn, "LMNGTNS", "LEWES", start_date).await?;
-    
-    for (rid, leg) in route.iter() {
-        println!("{:?}", (rid,leg));
-    }
-
-    let duration = route.last().unwrap().1.1.time - route.first().unwrap().1.0.time;
-    println!("{}", duration.num_minutes());
-    println!("Time: {:0>2}:{:0>2}", duration.num_hours(), duration.num_minutes() % 60);
-    println!("Number of trains: {}", route.iter().map(|(id, _)| id).cloned().collect::<HashSet<_>>().len());
+    // println!("{}", duration.num_minutes());
+    // println!("Time: {:0>2}:{:0>2}", duration.num_hours(), duration.num_minutes() % 60);
 
     Ok(())
 
-    // let map = build_to_map(parse(&doc));
-
-    // let range = map.range(build_range(
-    //     "LMNGTNS", 
-    //     start_date, 
-    //     start_date + Duration::hours(3),
-    // ));
-
-    // // let neighbors = get_neighbors(range, start_date);
-    // // let (n, d) = neighbors[0].clone();
-    // // let next_date = start_date + d;
-    // // let range2 =  map.range(build_range("COVNTRY", next_date, next_date + Duration::hours(3)));
-
-    // // let neighbors2: = get_neighbors(range2, next_date);
-
-    // let route = shortest_route(&map, "LMNGTNS", "LEWES", start_date);
-
-    // for stop in route.iter() {
-    //     println!("{:?}", stop);
-    // }
-
-    // let duration = route.last().unwrap().1.1.time - start_date;
-    // println!("Time: {:0>2}:{:0>2}", duration.num_hours(), duration.num_minutes() % 60);
-    // println!("Number of trains: {}", route.iter().map(|(id, _)| id).cloned().collect::<HashSet<_>>().len())
 }
